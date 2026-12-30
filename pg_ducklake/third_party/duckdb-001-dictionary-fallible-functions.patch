@@ -1,0 +1,108 @@
+DuckDB 2.0: evaluate fallible functions once per dictionary entry again.
+
+duckdb#24389 (2026-08) marked many functions fallible (date_trunc, date_part,
+casts, ...), and ExecuteFunctionState skips the dictionary optimization for any
+function that can throw. On low-cardinality Parquet columns (e.g. MatkaBetFlat
+"gameAt": 2,553 values over 57.8M rows) a daily date_trunc rollup went from
+0.29 s on DuckDB 1.5.6 to 1.85 s.
+
+This computes the dictionary speculatively for fallible functions; if an entry
+throws an execution error, it remembers that dictionary and falls back to
+row-wise execution, which raises only the errors that referenced rows hit (the
+same pattern as TRY in execute_operator.cpp). Infallible functions are
+unchanged.
+
+Drop when upstream restores dictionary execution for fallible functions
+(check src/execution/expression_executor/execute_function.cpp).
+---
+diff --git a/src/execution/expression_executor/execute_function.cpp b/src/execution/expression_executor/execute_function.cpp
+index ef1fe0bc..1e4041e1 100644
+--- a/src/execution/expression_executor/execute_function.cpp
++++ b/src/execution/expression_executor/execute_function.cpp
+@@ -1,4 +1,5 @@
+ #include "duckdb/common/enums/debug_verification_mode.hpp"
++#include "duckdb/common/error_data.hpp"
+ #include "duckdb/common/vector/flat_vector.hpp"
+ #include "duckdb/execution/expression_executor.hpp"
+ #include "duckdb/main/config.hpp"
+@@ -9,9 +10,10 @@ namespace duckdb {
+ ExecuteFunctionState::ExecuteFunctionState(const Expression &expr, ExpressionExecutorState &root)
+     : ExpressionState(expr, root) {
+ 	// Check if the expression is eligible for dictionary optimization
+-	if (!expr.IsConsistent() || expr.IsVolatile() || expr.CanThrow()) {
+-		return; // Needs to be consistent, non-volatile, and non-throwing
++	if (!expr.IsConsistent() || expr.IsVolatile()) {
++		return; // Needs to be consistent and non-volatile
+ 	}
++	can_throw = expr.CanThrow();
+ 
+ 	if (expr.GetReturnType().InternalType() == PhysicalType::STRUCT) {
+ 		return; // FIXME: get this working for STRUCT
+@@ -82,6 +84,10 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
+ 			return false;
+ 		}
+ 
++		if (can_throw && input_dictionary_id == failed_input_dictionary_id) {
++			return false; // Already threw on this dictionary
++		}
++
+ 		// We can do dictionary optimization! Re-initialize
+ 		// We only store the new dictionary in the state after it has been fully computed,
+ 		// so that a function that throws halfway through does not leave a partially initialized dictionary behind
+@@ -97,18 +103,28 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
+ 		}
+ 
+ 		// Loop over the dictionary, executing at most STANDARD_VECTOR_SIZE at a time
+-		for (idx_t offset = 0; offset < input_dictionary_size; offset += STANDARD_VECTOR_SIZE) {
+-			const auto count = MinValue<idx_t>(input_dictionary_size - offset, STANDARD_VECTOR_SIZE);
+-
+-			// Offset the input dictionary
+-			Vector offset_input(DictionaryVector::Child(unary_input), offset, offset + count);
+-			input_chunk.data[input_col_idx.GetIndex()].Reference(offset_input);
+-			input_chunk.SetChildCardinality(count);
+-
+-			// Execute, storing the result in an intermediate vector, and copying it to the output dictionary
+-			Vector output_intermediate(result.GetType());
+-			expr.Function().Execute(input_chunk, state, output_intermediate);
+-			VectorOperations::Copy(output_intermediate, new_dictionary->data, count, 0, offset);
++		try {
++			for (idx_t offset = 0; offset < input_dictionary_size; offset += STANDARD_VECTOR_SIZE) {
++				const auto count = MinValue<idx_t>(input_dictionary_size - offset, STANDARD_VECTOR_SIZE);
++
++				// Offset the input dictionary
++				Vector offset_input(DictionaryVector::Child(unary_input), offset, offset + count);
++				input_chunk.data[input_col_idx.GetIndex()].Reference(offset_input);
++				input_chunk.SetChildCardinality(count);
++
++				// Execute, storing the result in an intermediate vector, and copying it to the output dictionary
++				Vector output_intermediate(result.GetType());
++				expr.Function().Execute(input_chunk, state, output_intermediate);
++				VectorOperations::Copy(output_intermediate, new_dictionary->data, count, 0, offset);
++			}
++		} catch (std::exception &ex) {
++			// An entry that no row references may throw; row-wise execution raises only the errors rows hit
++			ErrorData error(ex);
++			if (!can_throw || !Exception::IsExecutionError(error.Type())) {
++				throw;
++			}
++			failed_input_dictionary_id = input_dictionary_id;
++			return false;
+ 		}
+ 
+ 		output_dictionary = std::move(new_dictionary);
+diff --git a/src/include/duckdb/execution/expression_executor_state.hpp b/src/include/duckdb/execution/expression_executor_state.hpp
+index a2b86440..e64ef42f 100644
+--- a/src/include/duckdb/execution/expression_executor_state.hpp
++++ b/src/include/duckdb/execution/expression_executor_state.hpp
+@@ -86,6 +86,11 @@ private:
+ 	buffer_ptr<DictionaryEntry> output_dictionary;
+ 	//! ID of the input dictionary Vector
+ 	string current_input_dictionary_id;
++	//! Whether the function can throw: the dictionary is then computed speculatively, falling back to row-wise
++	//! execution if any entry throws (rows may not reference that entry)
++	bool can_throw = false;
++	//! ID of the last input dictionary on which the speculative execution threw
++	string failed_input_dictionary_id;
+ };
+ 
+ struct ExpressionExecutorState {

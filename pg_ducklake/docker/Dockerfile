@@ -57,6 +57,9 @@ COPY --chown=postgres:postgres .git/modules/pg_ducklake/third_party/ducklake .gi
 COPY --chown=postgres:postgres pg_ducklake/Makefile pg_ducklake/pg_ducklake_extensions.cmake pg_ducklake/vcpkg.json pg_ducklake/
 COPY --chown=postgres:postgres pg_ducklake/third_party pg_ducklake/third_party
 
+# Our DuckDB patches (the Makefile only applies ducklake-*.patch).
+RUN for p in pg_ducklake/third_party/duckdb-*.patch; do patch -d duckdb -p1 --forward < "$p" || exit 1; done
+
 RUN --mount=type=cache,target=/ccache/,uid=999,gid=999 \
     VCPKG_TARGET_TRIPLET="$(cat /vcpkg/triplet)" make -j$(nproc) -C pg_ducklake duckdb
 
